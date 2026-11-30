@@ -53,7 +53,14 @@ const nextConfig = {
     // Tree-shake heavy barrel imports to cut compile + bundle size
     optimizePackageImports: ["@xyflow/react", "@dnd-kit/core", "@dnd-kit/sortable", "material-symbols", "marked"],
   },
-  webpack: (config, { isServer }) => {
+  webpack: (config, { isServer, webpack }) => {
+    if (isServer && process.env.NINEROUTER_CLOUDFLARE_BUILD === "1") {
+      // Workers use PostgreSQL; runtime guards cannot hide SQLite imports from OpenNext.
+      config.plugins.push(new webpack.IgnorePlugin({
+        resourceRegExp: /^\.\/adapters\/(?:bunSqliteAdapter|betterSqliteAdapter|nodeSqliteAdapter|sqljsAdapter)\.js$/,
+        contextRegExp: /[\\/]src[\\/]lib[\\/]db$/,
+      }));
+    }
     // Prevent Windows EPERM readlink errors on locked system/AppData paths
     config.resolve.symlinks = false;
     // Ignore fs/path modules in browser bundle
