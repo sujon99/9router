@@ -1,15 +1,20 @@
-import { ensureDirs, DATA_FILE } from "./paths.js";
 import { stripNullBytes } from "./helpers/nullBytes.js";
 
 // Use global to survive Next.js dev hot-reload (module state resets on reload)
 if (!global._dbAdapter) global._dbAdapter = { instance: null, initPromise: null, logged: false };
 const state = global._dbAdapter;
 
+const DATABASE_PROVIDER = process.env.DATABASE_PROVIDER || "sqlite";
+const DATABASE_URL = process.env.DATABASE_URL || "";
+
+// ─── SQLite driver candidates ────────────────────────────────────────────
+
 async function tryBunSqlite() {
-  // Bun runtime only — built-in, no install needed
   if (!process.versions.bun) return null;
   try {
     const { createBunSqliteAdapter } = await import("./adapters/bunSqliteAdapter.js");
+    const { DATA_FILE, ensureDirs } = await import("./paths.js");
+    ensureDirs();
     return await createBunSqliteAdapter(DATA_FILE);
   } catch (e) {
     console.warn(`[DB] bun:sqlite unavailable: ${e.message}`);
@@ -18,14 +23,13 @@ async function tryBunSqlite() {
 }
 
 async function tryBetterSqlite() {
-  // Skip on Bun — better-sqlite3 native bindings unsupported
   if (process.versions.bun) return null;
-  // Skip on Node >= 24: the native addon SIGSEGVs on load there, which is a
-  // process-level crash the try/catch below cannot recover from. node:sqlite covers it.
   const [nodeMajor] = process.versions.node.split(".").map(Number);
   if (nodeMajor >= 24) return null;
   try {
     const { createBetterSqliteAdapter } = await import("./adapters/betterSqliteAdapter.js");
+    const { DATA_FILE, ensureDirs } = await import("./paths.js");
+    ensureDirs();
     return createBetterSqliteAdapter(DATA_FILE);
   } catch (e) {
     console.warn(`[DB] better-sqlite3 unavailable: ${e.message}`);
@@ -34,12 +38,13 @@ async function tryBetterSqlite() {
 }
 
 async function tryNodeSqlite() {
-  // Built-in since Node 22.5.0 — no install needed. Skip under Bun (no node:sqlite).
   if (process.versions.bun) return null;
   const [maj, min] = process.versions.node.split(".").map(Number);
   if (maj < 22 || (maj === 22 && min < 5)) return null;
   try {
     const { createNodeSqliteAdapter } = await import("./adapters/nodeSqliteAdapter.js");
+    const { DATA_FILE, ensureDirs } = await import("./paths.js");
+    ensureDirs();
     return await createNodeSqliteAdapter(DATA_FILE);
   } catch (e) {
     console.warn(`[DB] node:sqlite unavailable: ${e.message}`);
@@ -50,6 +55,8 @@ async function tryNodeSqlite() {
 async function trySqlJs() {
   try {
     const { createSqlJsAdapter } = await import("./adapters/sqljsAdapter.js");
+    const { DATA_FILE, ensureDirs } = await import("./paths.js");
+    ensureDirs();
     return await createSqlJsAdapter(DATA_FILE);
   } catch (e) {
     console.warn(`[DB] sql.js unavailable: ${e.message}`);
@@ -57,45 +64,122 @@ async function trySqlJs() {
   }
 }
 
-/**
- * Make every bound string NUL-safe, once, for all drivers.
- *
- * SQLite stores TEXT as a NUL-terminated C string, so a bound string with an
- * embedded NUL is rejected by better-sqlite3 ("String contains null byte") and
- * silently truncated by node:sqlite. Values that carry raw bytes — a model id
- * or endpoint from the request, tool output, a diff — can contain one, and the
- * write then either aborts the flush worker or loses the tail without a
- * trace. Sanitising at the binding boundary covers every driver and every
- * column type with a single rule, instead of one call site at a time.
- *
- * @param {object} adapter
- * @returns {object} adapter with NUL-safe run/get/all
- */
+// ─── PostgreSQL driver ───────────────────────────────────────────────────
+
+async function tryPostgres() {
+  if (!DATABASE_URL) {
+    console.warn("[DB] DATABASE_URL not set for postgres provider");
+    return null;
+  }
+  try {
+    const { createPostgresAdapter } = await import("./adapters/postgresAdapter.js");
+    return await createPostgresAdapter(DATABASE_URL);
+  } catch (e) {
+    console.warn(`[DB] PostgreSQL unavailable: ${e.message}`);
+    return null;
+  }
+}
+
+// ─── NUL-safe param wrapper ──────────────────────────────────────────────
+
 function withNullByteSafeParams(adapter) {
   const clean = (params) => (Array.isArray(params) ? params.map(stripNullBytes) : params);
+
+  if (adapter.isAsync) {
+    // PostgreSQL adapter — methods are already async
+    return {
+      ...adapter,
+      async run(sql, params = []) { return adapter.run(sql, clean(params)); },
+      async get(sql, params = []) { return adapter.get(sql, clean(params)); },
+      async all(sql, params = []) { return adapter.all(sql, clean(params)); },
+    };
+  }
+
+  // SQLite adapters — methods are sync, wrap them to be async for uniform interface
   return {
     ...adapter,
-    run: (sql, params = []) => adapter.run(sql, clean(params)),
-    get: (sql, params = []) => adapter.get(sql, clean(params)),
-    all: (sql, params = []) => adapter.all(sql, clean(params)),
+    run(sql, params = []) { return adapter.run(sql, clean(params)); },
+    get(sql, params = []) { return adapter.get(sql, clean(params)); },
+    all(sql, params = []) { return adapter.all(sql, clean(params)); },
   };
 }
 
+/**
+ * Wraps a synchronous SQLite adapter so that run/get/all/exec/transaction
+ * all return Promises. This lets repo code use `await db.run(…)` uniformly
+ * regardless of whether the backend is SQLite or PostgreSQL.
+ */
+function wrapSyncAsAsync(adapter) {
+  return {
+    ...adapter,
+    isAsync: true,
+    async run(sql, params = []) { return adapter.run(sql, params); },
+    async get(sql, params = []) { return adapter.get(sql, params); },
+    async all(sql, params = []) { return adapter.all(sql, params); },
+    async exec(sql) { return adapter.exec(sql); },
+    async transaction(fn) {
+      // SQLite transaction() takes a sync fn. We call the original sync transaction
+      // but the fn we pass can be async — we await the result.
+      // However, SQLite adapters expect a sync fn, so we need to handle this:
+      // If fn is async (returns a promise), we can't use the sync transaction wrapper.
+      // Instead we use SAVEPOINT manually for async compatibility.
+      if (fn.constructor.name === "AsyncFunction") {
+        // For async transaction functions, use SAVEPOINT approach
+        const sp = `sp_${Math.random().toString(36).slice(2)}`;
+        adapter.exec(`SAVEPOINT ${sp}`);
+        try {
+          const result = await fn(adapter);
+          adapter.exec(`RELEASE ${sp}`);
+          return result;
+        } catch (e) {
+          try { adapter.exec(`ROLLBACK TO ${sp}`); adapter.exec(`RELEASE ${sp}`); } catch {}
+          throw e;
+        }
+      }
+      // Sync fn — use the native transaction wrapper
+      return adapter.transaction(fn);
+    },
+    close() { return adapter.close(); },
+    raw: adapter.raw,
+    driver: adapter.driver,
+  };
+}
+
+// ─── Main init ───────────────────────────────────────────────────────────
+
 async function initAdapter() {
-  ensureDirs();
-  // Order per runtime:
-  //   Bun:  bun:sqlite → sql.js
-  //   Node: better-sqlite3 → node:sqlite (≥22.5) → sql.js
-  let adapter = await tryBunSqlite();
-  if (!adapter) adapter = await tryBetterSqlite();
-  if (!adapter) adapter = await tryNodeSqlite();
-  if (!adapter) adapter = await trySqlJs();
-  if (!adapter) throw new Error("[DB] No SQLite driver available (bun/better/node/sql.js all failed)");
+  let adapter;
+
+  if (DATABASE_PROVIDER === "postgres") {
+    // PostgreSQL mode — for Cloudflare / remote deployments
+    adapter = await tryPostgres();
+    if (!adapter) throw new Error("[DB] PostgreSQL connection failed — check DATABASE_URL");
+  } else {
+    // SQLite mode (default) — local file-based DB
+    const { ensureDirs } = await import("./paths.js");
+    ensureDirs();
+
+    adapter = await tryBunSqlite();
+    if (!adapter) adapter = await tryBetterSqlite();
+    if (!adapter) adapter = await tryNodeSqlite();
+    if (!adapter) adapter = await trySqlJs();
+    if (!adapter) throw new Error("[DB] No SQLite driver available (bun/better/node/sql.js all failed)");
+  }
 
   adapter = withNullByteSafeParams(adapter);
 
+  // Wrap sync SQLite adapters to present a uniform async interface
+  if (!adapter.isAsync) {
+    adapter = wrapSyncAsAsync(adapter);
+  }
+
   if (!state.logged) {
-    console.log(`[DB] Driver: ${adapter.driver} | file: ${DATA_FILE}`);
+    if (DATABASE_PROVIDER === "postgres") {
+      console.log(`[DB] Driver: ${adapter.driver} | remote: ${DATABASE_URL.replace(/\/\/[^@]+@/, "//***@")}`);
+    } else {
+      const { DATA_FILE } = await import("./paths.js");
+      console.log(`[DB] Driver: ${adapter.driver} | file: ${DATA_FILE}`);
+    }
     state.logged = true;
   }
 
@@ -113,4 +197,11 @@ export async function getAdapter() {
 export function getAdapterSync() {
   if (!state.instance) throw new Error("[DB] adapter not initialized — await getAdapter() first");
   return state.instance;
+}
+
+/**
+ * Returns true if the current adapter is PostgreSQL (remote).
+ */
+export function isPostgres() {
+  return DATABASE_PROVIDER === "postgres";
 }

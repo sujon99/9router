@@ -158,8 +158,17 @@ export const TABLES = {
   },
 };
 
-export function buildCreateTableSql(name, def) {
-  const cols = Object.entries(def.columns).map(([k, v]) => `${k} ${v}`);
+export function buildCreateTableSql(name, def, driver = "sqlite") {
+  const isPg = driver === "postgres";
+  const cols = Object.entries(def.columns).map(([k, v]) => {
+    let colDef = v;
+    if (isPg) {
+      colDef = colDef
+        .replace(/INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT/i, "SERIAL PRIMARY KEY")
+        .replace(/\bREAL\b/i, "DOUBLE PRECISION");
+    }
+    return `${k} ${colDef}`;
+  });
   if (def.primaryKey) cols.push(def.primaryKey);
   return `CREATE TABLE IF NOT EXISTS ${name} (${cols.join(", ")})`;
 }

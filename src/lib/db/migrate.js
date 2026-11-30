@@ -25,14 +25,14 @@ export class MigrationAborted extends Error {
 }
 
 // Insert rows one-by-one, collect failures, then assert COUNT(*) matches input length.
-function importWithAssertion(adapter, tableName, rows, insertFn, rowMeta) {
+async function importWithAssertion(adapter, tableName, rows, insertFn, rowMeta) {
   const dropped = [];
   for (const row of rows) {
-    try { insertFn(row); }
+    try { await insertFn(row); }
     catch (err) { dropped.push({ ...rowMeta(row), reason: err.message }); }
   }
-  const inserted = adapter.get(`SELECT COUNT(*) as c FROM ${tableName}`)?.c ?? 0;
-  if (inserted !== rows.length) {
+  const inserted = (await adapter.get(`SELECT COUNT(*) as c FROM ${tableName}`))?.c ?? 0;
+  if (Number(inserted) !== rows.length) {
     console.warn(`[DB][migrate] ${tableName} row-count mismatch: expected ${rows.length}, got ${inserted}. Dropped:`, dropped);
     throw new MigrationAborted(`${tableName} row-count mismatch: expected ${rows.length}, got ${inserted}`, dropped);
   }
@@ -43,31 +43,31 @@ function readJsonSafe(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf-8")); } catch { return null; }
 }
 
-function isFreshDb(adapter) {
+async function isFreshDb(adapter) {
   // Table _meta may not exist yet on truly fresh DB
   try {
-    const row = adapter.get(`SELECT COUNT(*) as c FROM _meta`);
-    return !row || row.c === 0;
+    const row = await adapter.get(`SELECT COUNT(*) as c FROM _meta`);
+    return !row || Number(row.c) === 0;
   } catch {
     return true;
   }
 }
 
 // ─── Versioned migrations runner (skip-version safe) ─────────────────────
-function runVersionedMigrations(adapter) {
+async function runVersionedMigrations(adapter) {
   // Bootstrap _meta first so we can read schemaVersion
-  adapter.exec(buildCreateTableSql("_meta", TABLES._meta));
+  await adapter.exec(buildCreateTableSql("_meta", TABLES._meta, adapter.driver));
 
-  const current = parseInt(getMetaSync(adapter, "schemaVersion", "0"), 10) || 0;
+  const current = parseInt(await getMetaSync(adapter, "schemaVersion", "0"), 10) || 0;
   const target = latestVersion();
   if (current >= target) return { applied: 0, from: current, to: current };
 
   const pending = MIGRATIONS.filter((m) => m.version > current);
   let lastApplied = current;
   for (const m of pending) {
-    adapter.transaction(() => {
-      m.up(adapter);
-      setMetaSync(adapter, "schemaVersion", m.version);
+    await adapter.transaction(async (db) => {
+      await m.up(db);
+      await setMetaSync(db, "schemaVersion", m.version);
     });
     lastApplied = m.version;
     console.log(`[DB][migrate] applied #${m.version} ${m.name}`);
@@ -76,24 +76,33 @@ function runVersionedMigrations(adapter) {
 }
 
 // ─── Auto-sync (additive only): add missing tables/columns/indexes ───────
-function syncSchemaFromTables(adapter) {
+async function syncSchemaFromTables(adapter) {
+  const isPg = adapter.driver === "postgres";
   for (const [tableName, def] of Object.entries(TABLES)) {
     // Create table if absent
-    adapter.exec(buildCreateTableSql(tableName, def));
+    await adapter.exec(buildCreateTableSql(tableName, def, adapter.driver));
 
     // Diff columns
-    const existing = adapter.all(`PRAGMA table_info(${tableName})`);
-    const existingNames = new Set(existing.map((r) => r.name));
+    let existingNames;
+    if (isPg) {
+      const existing = await adapter.all(
+        `SELECT column_name as name FROM information_schema.columns WHERE table_name = ?`,
+        [tableName.toLowerCase()]
+      );
+      existingNames = new Set(existing.map((r) => r.name.toLowerCase()));
+    } else {
+      const existing = await adapter.all(`PRAGMA table_info(${tableName})`);
+      existingNames = new Set(existing.map((r) => r.name.toLowerCase()));
+    }
+
     for (const [colName, colDef] of Object.entries(def.columns)) {
-      if (!existingNames.has(colName)) {
-        // SQLite ADD COLUMN restrictions: no PRIMARY KEY / UNIQUE w/o NULL ok.
-        // We strip PRIMARY KEY / UNIQUE since those are only valid at create time.
+      if (!existingNames.has(colName.toLowerCase())) {
         const safeDef = colDef
           .replace(/PRIMARY KEY( AUTOINCREMENT)?/i, "")
           .replace(/UNIQUE/i, "")
           .trim();
         try {
-          adapter.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${safeDef}`);
+          await adapter.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${safeDef}`);
           console.log(`[DB][sync] +column ${tableName}.${colName}`);
         } catch (e) {
           console.warn(`[DB][sync] add column ${tableName}.${colName} failed: ${e.message}`);
@@ -103,7 +112,7 @@ function syncSchemaFromTables(adapter) {
 
     // Indexes (idempotent)
     for (const idx of def.indexes || []) {
-      try { adapter.exec(idx); } catch {}
+      try { await adapter.exec(idx); } catch {}
     }
   }
 }
@@ -217,25 +226,26 @@ export async function runMigrationOnce(adapter) {
   if (_migratedAdapters.has(adapter)) return;
   _migratedAdapters.add(adapter);
 
+  const isPg = adapter.driver === "postgres";
+
   // Capture freshness BEFORE migrations stamp _meta (otherwise we'd misclassify
   // a brand-new DB as non-fresh once schemaVersion is written).
-  const fresh = isFreshDb(adapter);
+  const fresh = await isFreshDb(adapter);
 
   // Prune stale backups every boot so old oversized backups shrink to KEEP.
-  pruneOldBackups();
+  if (!isPg) pruneOldBackups();
 
   // Bootstrap _meta so we can read the stored backup schema version below
-  // (runVersionedMigrations also ensures this, but we need it earlier here).
-  adapter.exec(buildCreateTableSql("_meta", TABLES._meta));
+  await adapter.exec(buildCreateTableSql("_meta", TABLES._meta, adapter.driver));
 
   // Detect a pending schema change via the central SCHEMA_VERSION const.
   // A lightweight backup is taken BEFORE any schema mutation below.
-  const storedSchemaVer = parseInt(getMetaSync(adapter, "backupSchemaVersion", "0"), 10) || 0;
+  const storedSchemaVer = parseInt(await getMetaSync(adapter, "backupSchemaVersion", "0"), 10) || 0;
   const schemaChanging = !fresh && storedSchemaVer < SCHEMA_VERSION;
-  if (schemaChanging) {
+  if (schemaChanging && !isPg) {
     try {
       const backupDir = makeBackupDir(`schema-${storedSchemaVer}-to-${SCHEMA_VERSION}`);
-      backupDbLite(adapter, backupDir);
+      await backupDbLite(adapter, backupDir);
       pruneOldBackups();
       console.log(`[DB][migrate] pre-schema backup ${storedSchemaVer} → ${SCHEMA_VERSION}: ${backupDir}`);
     } catch (e) {
@@ -244,54 +254,55 @@ export async function runMigrationOnce(adapter) {
   }
 
   // 1. Always run versioned migrations chain (skip-version safe)
-  const migInfo = runVersionedMigrations(adapter);
+  await runVersionedMigrations(adapter);
 
   // 2. Additive sync (auto add missing columns/indexes declared in TABLES)
-  syncSchemaFromTables(adapter);
+  await syncSchemaFromTables(adapter);
 
   // Stamp the schema version we just reached so future boots skip re-backup.
-  setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);
+  await setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);
 
-  // 3. One-time legacy JSON import (only if DB was fresh on entry)
-  const alreadyImported = fs.existsSync(MIGRATED_MARKER);
-  const legacyMain = readJsonSafe(LEGACY_FILES.main);
-  const legacyUsage = readJsonSafe(LEGACY_FILES.usage);
-  const legacyDisabled = readJsonSafe(LEGACY_FILES.disabled);
-  const legacyDetails = readJsonSafe(LEGACY_FILES.details);
-  const hasLegacy = !!(legacyMain || legacyUsage || legacyDisabled || legacyDetails);
+  // 3. One-time legacy JSON import (only if DB was fresh on entry, SQLite only)
+  if (!isPg) {
+    const alreadyImported = fs.existsSync(MIGRATED_MARKER);
+    const legacyMain = readJsonSafe(LEGACY_FILES.main);
+    const legacyUsage = readJsonSafe(LEGACY_FILES.usage);
+    const legacyDisabled = readJsonSafe(LEGACY_FILES.disabled);
+    const legacyDetails = readJsonSafe(LEGACY_FILES.details);
+    const hasLegacy = !!(legacyMain || legacyUsage || legacyDisabled || legacyDetails);
 
-  if (fresh && hasLegacy && !alreadyImported) {
-    const t0 = Date.now();
-    const backupDir = makeBackupDir("migrate-from-json");
-    for (const f of Object.values(LEGACY_FILES)) backupFile(f, backupDir);
+    if (fresh && hasLegacy && !alreadyImported) {
+      const t0 = Date.now();
+      const backupDir = makeBackupDir("migrate-from-json");
+      for (const f of Object.values(LEGACY_FILES)) backupFile(f, backupDir);
 
-    try {
-      adapter.transaction(() => {
-        importLegacyMain(adapter, legacyMain);
-        importLegacyUsage(adapter, legacyUsage);
-        importLegacyDisabled(adapter, legacyDisabled);
-        importLegacyDetails(adapter, legacyDetails);
-        setMetaSync(adapter, "appVersion", getAppVersion());
-        setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);
-        setMetaSync(adapter, "migratedAt", new Date().toISOString());
-      });
-    } catch (err) {
-      if (err instanceof MigrationAborted) {
-        console.error(`[DB][migrate] aborted: ${err.message} | legacy JSON kept | backup: ${backupDir}`);
-        return;
+      try {
+        await adapter.transaction(async (db) => {
+          await importLegacyMain(db, legacyMain);
+          await importLegacyUsage(db, legacyUsage);
+          await importLegacyDisabled(db, legacyDisabled);
+          await importLegacyDetails(db, legacyDetails);
+          await setMetaSync(db, "appVersion", getAppVersion());
+          await setMetaSync(db, "backupSchemaVersion", SCHEMA_VERSION);
+          await setMetaSync(db, "migratedAt", new Date().toISOString());
+        });
+      } catch (err) {
+        if (err instanceof MigrationAborted) {
+          console.error(`[DB][migrate] aborted: ${err.message} | legacy JSON kept | backup: ${backupDir}`);
+          return;
+        }
+        throw err;
       }
-      throw err;
-    }
 
-    try { fs.writeFileSync(MIGRATED_MARKER, new Date().toISOString()); } catch {}
-    pruneOldBackups();
-    console.log(`[DB][migrate] JSON → SQLite in ${Date.now() - t0}ms | legacy JSON kept at DATA_DIR | backup: ${backupDir}`);
-    return;
+      try { fs.writeFileSync(MIGRATED_MARKER, new Date().toISOString()); } catch {}
+      pruneOldBackups();
+      console.log(`[DB][migrate] JSON → SQLite in ${Date.now() - t0}ms | legacy JSON kept at DATA_DIR | backup: ${backupDir}`);
+      return;
+    }
   }
 
-  // Track app version for informational purposes only. App version bumps no
-  // longer trigger a DB backup — only real schema changes (SCHEMA_VERSION) do.
+  // Track app version for informational purposes only.
   const newVer = getAppVersion();
-  const oldVer = getMetaSync(adapter, "appVersion", null);
-  if (oldVer !== newVer) setMetaSync(adapter, "appVersion", newVer);
+  const oldVer = await getMetaSync(adapter, "appVersion", null);
+  if (oldVer !== newVer) await setMetaSync(adapter, "appVersion", newVer);
 }

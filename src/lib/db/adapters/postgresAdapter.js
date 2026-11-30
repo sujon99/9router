@@ -1,0 +1,210 @@
+// PostgreSQL adapter — remote managed database for Cloudflare / serverless deployments.
+// Implements the same adapter interface as SQLite adapters but with **async** methods.
+// The driver.js wrapper normalizes all adapters to async so repo code is uniform.
+
+import pg from "pg";
+const { Pool } = pg;
+
+/**
+ * Rewrite SQLite `?` positional params to PostgreSQL `$1, $2, …` params.
+ */
+function rewriteParams(sql) {
+  let idx = 0;
+  return sql.replace(/\?/g, () => `$${++idx}`);
+}
+
+/**
+ * Rewrite SQLite-specific SQL to PostgreSQL-compatible SQL.
+ * Handles:
+ *  - `?` → `$N` parameter placeholders
+ *  - `PRAGMA …` → no-op
+ *  - `INSERT OR REPLACE INTO t(…) VALUES(…)` → INSERT … ON CONFLICT DO UPDATE
+ *  - `AUTOINCREMENT` → (handled via SERIAL in schema)
+ *  - `SAVEPOINT / RELEASE / ROLLBACK TO` → PostgreSQL compatible
+ *  - `sqlite_master` → `information_schema` (for backup.js)
+ *  - `ATTACH/DETACH DATABASE` → no-op (backup not applicable for remote PG)
+ */
+function rewriteSql(sql) {
+  // Skip PRAGMAs — they're SQLite-only
+  if (/^\s*PRAGMA\b/i.test(sql)) return null;
+
+  // Skip ATTACH/DETACH DATABASE (backup mechanism, not needed for remote PG)
+  if (/^\s*(ATTACH|DETACH)\s+DATABASE\b/i.test(sql)) return null;
+
+  let out = sql;
+
+  // INSERT OR REPLACE → INSERT … ON CONFLICT DO UPDATE
+  // Pattern: INSERT OR REPLACE INTO table(col1, col2, ...) VALUES(?, ?, ...)
+  const insertOrReplace = out.match(
+    /^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+(\w+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)/i
+  );
+  if (insertOrReplace) {
+    const [, table, colList, valList] = insertOrReplace;
+    const cols = colList.split(",").map((c) => c.trim());
+    // Determine the primary key (first column for most tables, or composite for kv)
+    let conflictTarget;
+    if (table === "kv") {
+      conflictTarget = "scope, key";
+    } else {
+      conflictTarget = cols[0]; // First column is always the PK in this schema
+    }
+    const updateCols = cols
+      .filter((c) => !conflictTarget.split(",").map((s) => s.trim()).includes(c))
+      .map((c) => `${c} = EXCLUDED.${c}`)
+      .join(", ");
+    if (updateCols) {
+      out = `INSERT INTO ${table}(${colList}) VALUES(${valList}) ON CONFLICT(${conflictTarget}) DO UPDATE SET ${updateCols}`;
+    } else {
+      out = `INSERT INTO ${table}(${colList}) VALUES(${valList}) ON CONFLICT(${conflictTarget}) DO NOTHING`;
+    }
+  }
+
+  // Handle ON CONFLICT(id) DO UPDATE SET … (already in some SQL) — ensure it stays valid
+  // No rewrite needed, PostgreSQL supports this syntax natively.
+
+  // Replace ? with $N
+  out = rewriteParams(out);
+
+  return out;
+}
+
+export async function createPostgresAdapter(connectionString) {
+  const pool = new Pool({
+    connectionString,
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+    ssl: connectionString.includes("sslmode=require")
+      ? { rejectUnauthorized: false }
+      : undefined,
+  });
+
+  // Verify connectivity
+  try {
+    const client = await pool.connect();
+    client.release();
+  } catch (e) {
+    console.error(`[DB] PostgreSQL connection failed: ${e.message}`);
+    throw e;
+  }
+
+  return {
+    driver: "postgres",
+    isAsync: true, // Flag for driver.js to handle async wrapping
+
+    async run(sql, params = []) {
+      const rewritten = rewriteSql(sql);
+      if (!rewritten) return { changes: 0, lastInsertRowid: null };
+      try {
+        const result = await pool.query(rewritten, params);
+        return {
+          changes: result.rowCount ?? 0,
+          lastInsertRowid: result.rows?.[0]?.id ?? null,
+        };
+      } catch (e) {
+        // Log and rethrow for debugging
+        console.error(`[DB][postgres] run error: ${e.message}\n  SQL: ${rewritten}\n  Params: ${JSON.stringify(params)}`);
+        throw e;
+      }
+    },
+
+    async get(sql, params = []) {
+      const rewritten = rewriteSql(sql);
+      if (!rewritten) return undefined;
+      try {
+        const result = await pool.query(rewritten, params);
+        return result.rows[0] || undefined;
+      } catch (e) {
+        console.error(`[DB][postgres] get error: ${e.message}\n  SQL: ${rewritten}`);
+        throw e;
+      }
+    },
+
+    async all(sql, params = []) {
+      const rewritten = rewriteSql(sql);
+      if (!rewritten) return [];
+      try {
+        const result = await pool.query(rewritten, params);
+        return result.rows;
+      } catch (e) {
+        console.error(`[DB][postgres] all error: ${e.message}\n  SQL: ${rewritten}`);
+        throw e;
+      }
+    },
+
+    async exec(sql) {
+      const statements = sql
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const stmt of statements) {
+        const rewritten = rewriteSql(stmt);
+        if (rewritten) {
+          try {
+            await pool.query(rewritten);
+          } catch (e) {
+            // Some statements may fail (e.g., PRAGMA) — skip gracefully
+            if (!e.message.includes("syntax error")) {
+              console.warn(`[DB][postgres] exec warning: ${e.message}\n  SQL: ${rewritten}`);
+            }
+          }
+        }
+      }
+    },
+
+    async transaction(fn) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+
+        // Build a client-scoped adapter for use inside the transaction
+        const txAdapter = {
+          async run(sql, params = []) {
+            const rewritten = rewriteSql(sql);
+            if (!rewritten) return { changes: 0, lastInsertRowid: null };
+            const result = await client.query(rewritten, params);
+            return {
+              changes: result.rowCount ?? 0,
+              lastInsertRowid: result.rows?.[0]?.id ?? null,
+            };
+          },
+          async get(sql, params = []) {
+            const rewritten = rewriteSql(sql);
+            if (!rewritten) return undefined;
+            const result = await client.query(rewritten, params);
+            return result.rows[0] || undefined;
+          },
+          async all(sql, params = []) {
+            const rewritten = rewriteSql(sql);
+            if (!rewritten) return [];
+            const result = await client.query(rewritten, params);
+            return result.rows;
+          },
+          async exec(sql) {
+            const statements = sql.split(";").map((s) => s.trim()).filter(Boolean);
+            for (const stmt of statements) {
+              const rewritten = rewriteSql(stmt);
+              if (rewritten) await client.query(rewritten);
+            }
+          },
+        };
+
+        // The fn now receives the tx-scoped adapter and must be async
+        const result = await fn(txAdapter);
+        await client.query("COMMIT");
+        return result;
+      } catch (e) {
+        try { await client.query("ROLLBACK"); } catch {}
+        throw e;
+      } finally {
+        client.release();
+      }
+    },
+
+    async close() {
+      await pool.end();
+    },
+
+    raw: pool,
+  };
+}

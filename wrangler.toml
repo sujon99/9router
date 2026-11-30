@@ -1,0 +1,21 @@
+name = "9router"
+main = ".open-next/worker.js"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = ".open-next/assets"
+binding = "ASSETS"
+
+[vars]
+NODE_ENV = "production"
+DATABASE_PROVIDER = "postgres"
+OBSERVABILITY_ENABLED = "true"
+ENABLE_REQUEST_LOGS = "false"
+REQUIRE_API_KEY = "false"
+AUTH_COOKIE_SECURE = "true"
+
+# Set secrets via:
+#   npx wrangler secret put DATABASE_URL
+#   npx wrangler secret put JWT_SECRET
+#   npx wrangler secret put INITIAL_PASSWORD
