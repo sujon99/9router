@@ -7,7 +7,7 @@ export default {
   name: "initial",
   async up(db) {
     for (const [name, def] of Object.entries(TABLES)) {
-      await db.exec(buildCreateTableSql(name, def));
+      await db.exec(buildCreateTableSql(name, def, db.driver));
       for (const idx of def.indexes || []) await db.exec(idx);
     }
   },
