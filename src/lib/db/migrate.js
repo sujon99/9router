@@ -85,11 +85,16 @@ async function syncSchemaFromTables(adapter) {
     // Diff columns
     let existingNames;
     if (isPg) {
-      const existing = await adapter.all(
-        `SELECT column_name as name FROM information_schema.columns WHERE table_name = ?`,
-        [tableName.toLowerCase()]
-      );
-      existingNames = new Set(existing.map((r) => r.name.toLowerCase()));
+      let names = [];
+      try { names = adapter.columns ? await adapter.columns(tableName) : []; } catch {}
+      if (!names.length) {
+        const existing = await adapter.all(
+          `SELECT column_name as name FROM information_schema.columns WHERE table_name = ?`,
+          [tableName.toLowerCase()]
+        );
+        names = existing.map((r) => r.name);
+      }
+      existingNames = new Set(names.map((n) => String(n).toLowerCase()));
     } else {
       const existing = await adapter.all(`PRAGMA table_info(${tableName})`);
       existingNames = new Set(existing.map((r) => r.name.toLowerCase()));
@@ -254,10 +259,14 @@ export async function runMigrationOnce(adapter) {
   }
 
   // 1. Always run versioned migrations chain (skip-version safe)
-  await runVersionedMigrations(adapter);
+  const { applied } = await runVersionedMigrations(adapter);
 
-  // 2. Additive sync (auto add missing columns/indexes declared in TABLES)
-  await syncSchemaFromTables(adapter);
+  // 2. Additive sync (auto add missing columns/indexes declared in TABLES).
+  // Remote Postgres: every statement is a network round trip (and on Workers a
+  // fresh connection), so skip the ~50-query sync when the schema is already
+  // current — otherwise cold-start requests time out.
+  const pgSchemaCurrent = isPg && !fresh && applied === 0 && storedSchemaVer >= SCHEMA_VERSION;
+  if (!pgSchemaCurrent) await syncSchemaFromTables(adapter);
 
   // Stamp the schema version we just reached so future boots skip re-backup.
   await setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);

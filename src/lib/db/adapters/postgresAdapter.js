@@ -262,6 +262,14 @@ export async function createPostgresAdapter(connectionString) {
       }
     },
 
+    // Column names via result metadata — works on real Postgres and on PG-wire
+    // proxies over SQLite (e.g. Layerbase) where information_schema is empty.
+    async columns(table) {
+      if (!/^\w+$/.test(table)) throw new Error(`bad table name: ${table}`);
+      const result = await pool.query(`SELECT * FROM ${table} LIMIT 0`);
+      return (result.fields || []).map((f) => f.name);
+    },
+
     async close() {
       await pool.end();
     },
