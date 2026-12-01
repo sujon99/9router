@@ -3,7 +3,28 @@
 // The driver.js wrapper normalizes all adapters to async so repo code is uniform.
 
 import pg from "pg";
-const { Pool } = pg;
+import { TABLES } from "../schema.js";
+const { Pool, Client } = pg;
+
+// PostgreSQL folds unquoted identifiers to lowercase, so `SELECT *` returns
+// `authtype`, `isactive`, `createdat`… Repo code reads camelCase (r.authType),
+// so map result keys back to the schema's canonical names.
+const CANONICAL_COLUMNS = new Map();
+for (const def of Object.values(TABLES)) {
+  for (const col of Object.keys(def.columns)) CANONICAL_COLUMNS.set(col.toLowerCase(), col);
+}
+
+function normalizeRow(row) {
+  if (!row) return row;
+  const out = {};
+  for (const [k, v] of Object.entries(row)) out[CANONICAL_COLUMNS.get(k) || k] = v;
+  return out;
+}
+
+// Cloudflare Workers forbid reusing I/O objects (sockets) across requests, so a
+// module-level Pool breaks after the first request. There, open a short-lived
+// client per operation (pair with Hyperdrive for pooled, low-latency connects).
+const IS_WORKERD = typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
 
 /**
  * Rewrite SQLite `?` positional params to PostgreSQL `$1, $2, …` params.
@@ -69,15 +90,30 @@ function rewriteSql(sql) {
 }
 
 export async function createPostgresAdapter(connectionString) {
-  const pool = new Pool({
+  const clientConfig = {
     connectionString,
-    max: 10,
-    idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000,
     ssl: connectionString.includes("sslmode=require")
       ? { rejectUnauthorized: false }
       : undefined,
-  });
+  };
+
+  const pool = IS_WORKERD
+    ? {
+        // Pool-compatible facade: fresh connection per checkout / query.
+        async connect() {
+          const client = new Client(clientConfig);
+          await client.connect();
+          client.release = () => { client.end().catch(() => {}); };
+          return client;
+        },
+        async query(text, params) {
+          const client = await this.connect();
+          try { return await client.query(text, params); } finally { client.release(); }
+        },
+        async end() {},
+      }
+    : new Pool({ ...clientConfig, max: 10, idleTimeoutMillis: 30000 });
 
   // Verify connectivity
   try {
@@ -113,7 +149,7 @@ export async function createPostgresAdapter(connectionString) {
       if (!rewritten) return undefined;
       try {
         const result = await pool.query(rewritten, params);
-        return result.rows[0] || undefined;
+        return normalizeRow(result.rows[0]) || undefined;
       } catch (e) {
         console.error(`[DB][postgres] get error: ${e.message}\n  SQL: ${rewritten}`);
         throw e;
@@ -125,7 +161,7 @@ export async function createPostgresAdapter(connectionString) {
       if (!rewritten) return [];
       try {
         const result = await pool.query(rewritten, params);
-        return result.rows;
+        return result.rows.map(normalizeRow);
       } catch (e) {
         console.error(`[DB][postgres] all error: ${e.message}\n  SQL: ${rewritten}`);
         throw e;
@@ -172,13 +208,13 @@ export async function createPostgresAdapter(connectionString) {
             const rewritten = rewriteSql(sql);
             if (!rewritten) return undefined;
             const result = await client.query(rewritten, params);
-            return result.rows[0] || undefined;
+            return normalizeRow(result.rows[0]) || undefined;
           },
           async all(sql, params = []) {
             const rewritten = rewriteSql(sql);
             if (!rewritten) return [];
             const result = await client.query(rewritten, params);
-            return result.rows;
+            return result.rows.map(normalizeRow);
           },
           async exec(sql) {
             const statements = sql.split(";").map((s) => s.trim()).filter(Boolean);

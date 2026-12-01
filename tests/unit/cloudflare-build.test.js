@@ -34,7 +34,7 @@ async function compileDriver(cloudflare) {
     externals: ["pg", "better-sqlite3", "sql.js", "bun:sqlite", "node:sqlite"],
     plugins: [new optimize.LimitChunkCountPlugin({ maxChunks: 1 })],
     optimization: { minimize: false },
-  }, { isServer: true, webpack: { IgnorePlugin } });
+  }, { isServer: true, nextRuntime: "nodejs", webpack: { IgnorePlugin } });
   const stats = await new Promise((resolveStats, reject) => {
     const compiler = webpack(config);
     compiler.run((error, result) => {
@@ -80,11 +80,17 @@ describe("Cloudflare database bundling", () => {
     expect(await readFile(bundle, "utf8")).not.toContain('require("bun:sqlite")');
   }, 30000);
 
-  it("does not change browser or ordinary server builds", () => {
-    for (const [cloudflare, isServer] of [["", true], ["1", false]]) {
+  it("limits the exclusion to Cloudflare Node.js server builds", () => {
+    const cases = [
+      ["1", true, "nodejs", 1],
+      ["1", true, "edge", 0],
+      ["", true, "nodejs", 0],
+      ["1", false, undefined, 0],
+    ];
+    for (const [cloudflare, isServer, nextRuntime, expectedPlugins] of cases) {
       vi.stubEnv("NINEROUTER_CLOUDFLARE_BUILD", cloudflare);
-      const config = nextConfig.webpack({ resolve: {}, plugins: [] }, { isServer, webpack: { IgnorePlugin } });
-      expect(config.plugins).toEqual([]);
+      const config = nextConfig.webpack({ resolve: {}, plugins: [] }, { isServer, nextRuntime, webpack: { IgnorePlugin } });
+      expect(config.plugins.filter((p) => p instanceof IgnorePlugin)).toHaveLength(expectedPlugins);
     }
   });
 });

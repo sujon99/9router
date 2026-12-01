@@ -53,8 +53,8 @@ const nextConfig = {
     // Tree-shake heavy barrel imports to cut compile + bundle size
     optimizePackageImports: ["@xyflow/react", "@dnd-kit/core", "@dnd-kit/sortable", "material-symbols", "marked"],
   },
-  webpack: (config, { isServer, webpack }) => {
-    if (isServer && process.env.NINEROUTER_CLOUDFLARE_BUILD === "1") {
+  webpack: (config, { isServer, nextRuntime, webpack }) => {
+    if (isServer && nextRuntime === "nodejs" && process.env.NINEROUTER_CLOUDFLARE_BUILD === "1") {
       // Workers use PostgreSQL; runtime guards cannot hide SQLite imports from OpenNext.
       config.plugins.push(new webpack.IgnorePlugin({
         resourceRegExp: /^\.\/adapters\/(?:bunSqliteAdapter|betterSqliteAdapter|nodeSqliteAdapter|sqljsAdapter)\.js$/,
@@ -63,6 +63,43 @@ const nextConfig = {
     }
     // Prevent Windows EPERM readlink errors on locked system/AppData paths
     config.resolve.symlinks = false;
+    // Routes that read e.g. `path.join(process.env.APPDATA, ...)` make the output-file
+    // tracer (nft) crawl the build machine's user-profile dirs. nft calls readlink on
+    // every file *before* applying ignores, and a locked file (sockets, in-use exes)
+    // throws EACCES/EPERM, killing the build. Ignore those dirs for tracing, and report
+    // unreadable links as "not a symlink" (EINVAL), which nft already handles.
+    if (isServer) {
+      for (const plugin of config.plugins) {
+        if (plugin?.constructor?.name === "TraceEntryPointsPlugin" && Array.isArray(plugin.traceIgnores)) {
+          // Never trace files outside the tracing root: `../**` (same drive, made
+          // relative by nft) and `X:/**` / `X:\**` (another drive on Windows, kept
+          // absolute). Without this, routes touching os.homedir() ship the build
+          // machine's ~/.claude, ~/.codex DBs/credentials into the server bundle.
+          plugin.traceIgnores.push("../**", "?:/**", "?:\\**", "**/AppData/**", "**/Library/Application Support/**");
+        }
+      }
+      config.plugins.push({
+        apply(compiler) {
+          compiler.hooks.afterEnvironment.tap("SafeReadlink", () => {
+            const fs = compiler.inputFileSystem;
+            if (!fs?.readlink || fs.__safeReadlink) return;
+            const readlink = fs.readlink.bind(fs);
+            fs.readlink = (p, ...args) => {
+              const cb = args.pop();
+              readlink(p, ...args, (err, res) => {
+                if (err && (err.code === "EACCES" || err.code === "EPERM")) {
+                  const e = new Error(`EINVAL: not a readable link, readlink '${p}'`);
+                  e.code = "EINVAL";
+                  return cb(e);
+                }
+                cb(err, res);
+              });
+            };
+            fs.__safeReadlink = true;
+          });
+        },
+      });
+    }
     // Ignore fs/path modules in browser bundle
     if (!isServer) {
       config.resolve.fallback = {

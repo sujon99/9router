@@ -102,3 +102,8 @@ graphify-out/*
 start-dev-silent.cjs
 debug.log
 .scratch/
+
+# Cloudflare / OpenNext build output
+.open-next/
+.wrangler/
+.dev.vars
