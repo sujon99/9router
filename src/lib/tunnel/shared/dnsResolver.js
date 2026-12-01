@@ -1,8 +1,19 @@
 import dns from "dns";
 
-// Force public DNS to bypass OS negative cache (mDNSResponder holds NXDOMAIN)
-const resolver = new dns.promises.Resolver();
-resolver.setServers(["1.1.1.1", "1.0.0.1", "8.8.8.8"]);
+// Force public DNS to bypass OS negative cache (mDNSResponder holds NXDOMAIN).
+// Created lazily and guarded: Cloudflare Workers (workerd) throws "Not implemented"
+// from setServers(), and doing it at module scope crashed every importing route.
+let resolver;
+function getResolver() {
+  if (resolver !== undefined) return resolver;
+  try {
+    resolver = new dns.promises.Resolver();
+    resolver.setServers(["1.1.1.1", "1.0.0.1", "8.8.8.8"]);
+  } catch {
+    resolver = null;
+  }
+  return resolver;
+}
 
 // Try custom public DNS first, fall back to OS resolver
 // (Cloudflare DNS may not resolve all hostnames, e.g. *.ts.net)
@@ -12,6 +23,7 @@ export async function resolveDns(hostname, timeoutMs) {
     new Promise((_, rej) => setTimeout(() => rej(new Error("dns timeout")), timeoutMs)),
   ]).then(() => true).catch(() => false);
 
-  if (await tryResolver(() => resolver.resolve4(hostname))) return true;
+  const custom = getResolver();
+  if (custom && await tryResolver(() => custom.resolve4(hostname))) return true;
   return tryResolver(() => dns.promises.resolve4(hostname));
 }
