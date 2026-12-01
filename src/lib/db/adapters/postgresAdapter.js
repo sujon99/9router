@@ -89,6 +89,31 @@ function rewriteSql(sql) {
   return out;
 }
 
+
+// Some PG-wire proxies (e.g. Layerbase, SQLite behind the Postgres protocol)
+// reject `CREATE … IF NOT EXISTS` with "already exists" instead of no-op'ing.
+// Treat that as success. Inside a transaction, wrap in a SAVEPOINT so the
+// failed statement doesn't abort the whole transaction.
+const IDEMPOTENT_DDL = /^\s*CREATE\s+(UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\b/i;
+const EMPTY_RESULT = { rows: [], rowCount: 0 };
+
+async function safeQuery(q, text, params, inTx = false) {
+  if (!IDEMPOTENT_DDL.test(text)) return q.query(text, params);
+  const sp = inTx ? `ddl_${Math.random().toString(36).slice(2)}` : null;
+  if (sp) await q.query(`SAVEPOINT ${sp}`);
+  try {
+    const result = await q.query(text, params);
+    if (sp) await q.query(`RELEASE SAVEPOINT ${sp}`);
+    return result;
+  } catch (e) {
+    if (!/already exists/i.test(e?.message || "")) throw e;
+    if (sp) {
+      try { await q.query(`ROLLBACK TO SAVEPOINT ${sp}`); await q.query(`RELEASE SAVEPOINT ${sp}`); } catch {}
+    }
+    return EMPTY_RESULT;
+  }
+}
+
 export async function createPostgresAdapter(connectionString) {
   const clientConfig = {
     connectionString,
@@ -132,7 +157,7 @@ export async function createPostgresAdapter(connectionString) {
       const rewritten = rewriteSql(sql);
       if (!rewritten) return { changes: 0, lastInsertRowid: null };
       try {
-        const result = await pool.query(rewritten, params);
+        const result = await safeQuery(pool, rewritten, params);
         return {
           changes: result.rowCount ?? 0,
           lastInsertRowid: result.rows?.[0]?.id ?? null,
@@ -148,7 +173,7 @@ export async function createPostgresAdapter(connectionString) {
       const rewritten = rewriteSql(sql);
       if (!rewritten) return undefined;
       try {
-        const result = await pool.query(rewritten, params);
+        const result = await safeQuery(pool, rewritten, params);
         return normalizeRow(result.rows[0]) || undefined;
       } catch (e) {
         console.error(`[DB][postgres] get error: ${e.message}\n  SQL: ${rewritten}`);
@@ -160,7 +185,7 @@ export async function createPostgresAdapter(connectionString) {
       const rewritten = rewriteSql(sql);
       if (!rewritten) return [];
       try {
-        const result = await pool.query(rewritten, params);
+        const result = await safeQuery(pool, rewritten, params);
         return result.rows.map(normalizeRow);
       } catch (e) {
         console.error(`[DB][postgres] all error: ${e.message}\n  SQL: ${rewritten}`);
@@ -177,7 +202,7 @@ export async function createPostgresAdapter(connectionString) {
         const rewritten = rewriteSql(stmt);
         if (rewritten) {
           try {
-            await pool.query(rewritten);
+            await safeQuery(pool, rewritten);
           } catch (e) {
             // Some statements may fail (e.g., PRAGMA) — skip gracefully
             if (!e.message.includes("syntax error")) {
@@ -198,7 +223,7 @@ export async function createPostgresAdapter(connectionString) {
           async run(sql, params = []) {
             const rewritten = rewriteSql(sql);
             if (!rewritten) return { changes: 0, lastInsertRowid: null };
-            const result = await client.query(rewritten, params);
+            const result = await safeQuery(client, rewritten, params, true);
             return {
               changes: result.rowCount ?? 0,
               lastInsertRowid: result.rows?.[0]?.id ?? null,
@@ -207,20 +232,20 @@ export async function createPostgresAdapter(connectionString) {
           async get(sql, params = []) {
             const rewritten = rewriteSql(sql);
             if (!rewritten) return undefined;
-            const result = await client.query(rewritten, params);
+            const result = await safeQuery(client, rewritten, params, true);
             return normalizeRow(result.rows[0]) || undefined;
           },
           async all(sql, params = []) {
             const rewritten = rewriteSql(sql);
             if (!rewritten) return [];
-            const result = await client.query(rewritten, params);
+            const result = await safeQuery(client, rewritten, params, true);
             return result.rows.map(normalizeRow);
           },
           async exec(sql) {
             const statements = sql.split(";").map((s) => s.trim()).filter(Boolean);
             for (const stmt of statements) {
               const rewritten = rewriteSql(stmt);
-              if (rewritten) await client.query(rewritten);
+              if (rewritten) await safeQuery(client, rewritten, undefined, true);
             }
           },
         };
