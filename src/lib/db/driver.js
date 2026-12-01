@@ -188,8 +188,18 @@ async function initAdapter() {
   return adapter;
 }
 
+// Cloudflare Workers: a promise created in one request can never settle in
+// another, so a shared in-flight initPromise hangs every concurrent/later request.
+// There, share only the resolved instance (its queries open per-call connections).
+const IS_WORKERD = typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
+
 export async function getAdapter() {
   if (state.instance) return state.instance;
+  if (IS_WORKERD) {
+    const a = await initAdapter();
+    state.instance ??= a;
+    return state.instance;
+  }
   if (!state.initPromise) state.initPromise = initAdapter().then((a) => { state.instance = a; return a; });
   return state.initPromise;
 }
