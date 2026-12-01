@@ -138,7 +138,13 @@ export async function createPostgresAdapter(connectionString) {
         },
         async end() {},
       }
-    : new Pool({ ...clientConfig, max: 10, idleTimeoutMillis: 30000 });
+    : new Pool({
+        ...clientConfig,
+        // Serverless (Vercel): many short-lived instances — keep each pool small and
+        // rely on the provider pooler (e.g. Neon "-pooler" host). Override: PG_POOL_MAX.
+        max: Number(process.env.PG_POOL_MAX) || (process.env.VERCEL ? 3 : 10),
+        idleTimeoutMillis: process.env.VERCEL ? 10000 : 30000,
+      });
 
   // Verify connectivity
   try {
