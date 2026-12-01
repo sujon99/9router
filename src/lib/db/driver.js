@@ -200,7 +200,14 @@ export async function getAdapter() {
     state.instance ??= a;
     return state.instance;
   }
-  if (!state.initPromise) state.initPromise = initAdapter().then((a) => { state.instance = a; return a; });
+  if (!state.initPromise) {
+    state.initPromise = initAdapter().then(
+      (a) => { state.instance = a; return a; },
+      // Don't cache a failure: a warm (serverless) instance would otherwise
+      // repeat the same init error on every request until it's recycled.
+      (e) => { state.initPromise = null; throw e; },
+    );
+  }
   return state.initPromise;
 }
 
