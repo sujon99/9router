@@ -30,6 +30,8 @@ export function getDataDir() {
       console.warn(`[DATA_DIR] '${configured}' not writable → fallback ~/.${APP_NAME}`);
       return defaultDir();
     }
+    // Virtual fs without mkdir (Cloudflare Workers/unenv): keep the path, don't crash.
+    if (/not implemented/i.test(e?.message || "")) return configured;
     throw e;
   }
 }
