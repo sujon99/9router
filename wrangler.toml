@@ -25,3 +25,5 @@ AUTH_COOKIE_SECURE = "true"
 [[hyperdrive]]
 binding = "HYPERDRIVE"
 id = "86634b19eb3c477a8201102443b9cfe2"
+# Only for local emulation (wrangler dev / opennext deploy probe); never used in production.
+localConnectionString = "postgres://postgres:postgres@localhost:5432/9router"
