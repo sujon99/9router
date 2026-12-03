@@ -39,7 +39,17 @@ export function isStaleSocketError(error) {
 // Agents below come from the same copy — dispatcher options are only guaranteed
 // to match within one undici version.
 let undiciFetch = null;
+// Cloudflare Workers: undici/node:dns/net/tls are stubs there (ALPN, DNS, proxies
+// unsupported) — use the runtime's native fetch, which egresses via Cloudflare.
+const IS_WORKERD = typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
+// Captured once globally so a re-evaluated module never grabs the patched fetch.
+const nativeFetch = (globalThis.__9rNativeFetch ??= globalThis.fetch);
+function workerdFetch(url, options = {}) {
+  const { dispatcher, directFetch, forceFreshSocket, proxyUrl, ...rest } = options || {};
+  return nativeFetch(url, rest);
+}
 async function rawFetch(url, options) {
+  if (IS_WORKERD) return workerdFetch(url, options);
   undiciFetch ??= (await import("undici")).fetch;
   return undiciFetch(url, options);
 }
@@ -482,6 +492,10 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     options = { ...options, headers: applyClaudeCliVersion(options.headers) };
   }
   const targetUrl = typeof url === "string" ? url : url.toString();
+
+  if (IS_WORKERD && !normalizeString(proxyOptions?.vercelRelayUrl)) {
+    return workerdFetch(url, options);
+  }
 
   // Vercel relay: forward request via relay headers
   const vercelRelayUrl = normalizeString(proxyOptions?.vercelRelayUrl);
