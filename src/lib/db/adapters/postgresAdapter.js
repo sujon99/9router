@@ -6,6 +6,11 @@ import pg from "pg";
 import { TABLES } from "../schema.js";
 const { Pool, Client } = pg;
 
+// SQLite returns COUNT/SUM/MAX as numbers; pg returns BIGINT (int8, OID 20) and
+// NUMERIC (OID 1700) as strings, so `count + 1` became "51". Parse to numbers.
+pg.types.setTypeParser(20, (v) => (v === null ? null : Number(v)));
+pg.types.setTypeParser(1700, (v) => (v === null ? null : Number(v)));
+
 // PostgreSQL folds unquoted identifiers to lowercase, so `SELECT *` returns
 // `authtype`, `isactive`, `createdat`… Repo code reads camelCase (r.authType),
 // so map result keys back to the schema's canonical names.
@@ -53,6 +58,11 @@ function rewriteSql(sql) {
   if (/^\s*(ATTACH|DETACH)\s+DATABASE\b/i.test(sql)) return null;
 
   let out = sql;
+
+  // SQLite DDL that may reach us without driver-aware generation
+  out = out
+    .replace(/INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT/gi, "SERIAL PRIMARY KEY")
+    .replace(/(\s)REAL(\s+DEFAULT|\s*,|\s*\)|\s*$)/g, "$1DOUBLE PRECISION$2");
 
   // INSERT OR REPLACE → INSERT … ON CONFLICT DO UPDATE
   // Pattern: INSERT OR REPLACE INTO table(col1, col2, ...) VALUES(?, ?, ...)
@@ -138,7 +148,13 @@ export async function createPostgresAdapter(connectionString) {
         },
         async end() {},
       }
-    : new Pool({ ...clientConfig, max: 10, idleTimeoutMillis: 30000 });
+    : new Pool({
+        ...clientConfig,
+        // Serverless (Vercel): many short-lived instances — keep each pool small and
+        // rely on the provider pooler (e.g. Neon "-pooler" host). Override: PG_POOL_MAX.
+        max: Number(process.env.PG_POOL_MAX) || (process.env.VERCEL ? 3 : 10),
+        idleTimeoutMillis: process.env.VERCEL ? 10000 : 30000,
+      });
 
   // Verify connectivity
   try {
@@ -220,6 +236,7 @@ export async function createPostgresAdapter(connectionString) {
 
         // Build a client-scoped adapter for use inside the transaction
         const txAdapter = {
+          driver: "postgres",
           async run(sql, params = []) {
             const rewritten = rewriteSql(sql);
             if (!rewritten) return { changes: 0, lastInsertRowid: null };

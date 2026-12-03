@@ -66,14 +66,26 @@ async function trySqlJs() {
 
 // ─── PostgreSQL driver ───────────────────────────────────────────────────
 
+// Cloudflare Workers: prefer the Hyperdrive binding (pooled connections near the DB).
+async function hyperdriveUrl() {
+  if (!IS_WORKERD) return "";
+  try {
+    const { getCloudflareContext } = await import("@opennextjs/cloudflare");
+    return getCloudflareContext().env?.HYPERDRIVE?.connectionString || "";
+  } catch {
+    return "";
+  }
+}
+
 async function tryPostgres() {
-  if (!DATABASE_URL) {
+  const url = (await hyperdriveUrl()) || DATABASE_URL;
+  if (!url) {
     console.warn("[DB] DATABASE_URL not set for postgres provider");
     return null;
   }
   try {
     const { createPostgresAdapter } = await import("./adapters/postgresAdapter.js");
-    return await createPostgresAdapter(DATABASE_URL);
+    return await createPostgresAdapter(url);
   } catch (e) {
     console.warn(`[DB] PostgreSQL unavailable: ${e.message}`);
     return null;
@@ -200,7 +212,14 @@ export async function getAdapter() {
     state.instance ??= a;
     return state.instance;
   }
-  if (!state.initPromise) state.initPromise = initAdapter().then((a) => { state.instance = a; return a; });
+  if (!state.initPromise) {
+    state.initPromise = initAdapter().then(
+      (a) => { state.instance = a; return a; },
+      // Don't cache a failure: a warm (serverless) instance would otherwise
+      // repeat the same init error on every request until it's recycled.
+      (e) => { state.initPromise = null; throw e; },
+    );
+  }
   return state.initPromise;
 }
 

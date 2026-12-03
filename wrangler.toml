@@ -19,3 +19,9 @@ AUTH_COOKIE_SECURE = "true"
 #   npx wrangler secret put DATABASE_URL
 #   npx wrangler secret put JWT_SECRET
 #   npx wrangler secret put INITIAL_PASSWORD
+
+# Neon Postgres via Hyperdrive (pooled, low-latency connections from Workers).
+# Takes precedence over DATABASE_URL on Workers.
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "86634b19eb3c477a8201102443b9cfe2"

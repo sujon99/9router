@@ -5,6 +5,8 @@ const os = require("os");
 const APP_NAME = "9router";
 
 function defaultDir() {
+  // Vercel/serverless: only /tmp is writable (ephemeral; durable state lives in DATABASE_URL).
+  if (process.env.VERCEL) return path.join("/tmp", APP_NAME);
   if (process.platform === "win32") {
     return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), APP_NAME);
   }
