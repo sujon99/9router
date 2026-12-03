@@ -153,6 +153,39 @@ function formatTimeRemaining(value) {
   return days > 0 ? `${days}d ${hours}h` : `${hours}h`;
 }
 
+
+// Serverless hosts (e.g. Cloudflare Workers Free: 10ms CPU/request) can kill a
+// request mid-flight (503 "Exceeded CPU Limit"), mostly on cold isolates.
+// Cap parallel quota calls and retry transient 5xx a couple of times.
+const QUOTA_MAX_PARALLEL = 3;
+const QUOTA_RETRY_STATUSES = new Set([502, 503, 504]);
+let quotaActive = 0;
+const quotaWaiters = [];
+async function withQuotaSlot(fn) {
+  if (quotaActive >= QUOTA_MAX_PARALLEL) await new Promise((r) => quotaWaiters.push(r));
+  quotaActive++;
+  try { return await fn(); } finally {
+    quotaActive--;
+    quotaWaiters.shift()?.();
+  }
+}
+async function fetchQuotaWithRetry(url, attempts = 3) {
+  return withQuotaSlot(async () => {
+    let response;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        response = await fetch(url);
+      } catch (e) {
+        if (i === attempts - 1) throw e;
+        response = null;
+      }
+      if (response && !QUOTA_RETRY_STATUSES.has(response.status)) return response;
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 600 * (i + 1)));
+    }
+    return response;
+  });
+}
+
 export default function ProviderLimits() {
   const { copied, copy } = useCopyToClipboard();
   const searchParams = useSearchParams();
@@ -239,7 +272,7 @@ export default function ProviderLimits() {
           params.set("provider", providerFilter);
         }
 
-        const response = await fetch(
+        const response = await fetchQuotaWithRetry(
           `/api/providers/client?${params.toString()}`,
         );
         if (!response.ok) throw new Error("Failed to fetch connections");
@@ -277,7 +310,7 @@ export default function ProviderLimits() {
         `[ProviderLimits] Fetching quota for ${provider} (${connectionId})`,
       );
       const url = `/api/usage/${connectionId}${force ? "?force=1" : ""}`;
-      const response = await fetch(url);
+      const response = await fetchQuotaWithRetry(url);
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
