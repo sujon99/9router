@@ -1,0 +1,42 @@
+# Render Blueprint — 9Router on the Free plan, prebuilt image + Neon Postgres.
+# The image is built by .github/workflows/render-image.yml (see DEPLOY-RENDER.md).
+services:
+  - type: web
+    name: 9router
+    runtime: image
+    plan: free
+    region: singapore
+    image:
+      url: ghcr.io/sujon99/9router:render
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "20128"
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=384
+      - key: DATABASE_PROVIDER
+        value: postgres
+      - key: PG_POOL_MAX
+        value: "5"
+      # Render's load balancer appends the real client IP to X-Forwarded-For.
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: AUTH_COOKIE_SECURE
+        value: "true"
+      - key: REQUIRE_API_KEY
+        value: "true"
+      - key: ENABLE_REQUEST_LOGS
+        value: "false"
+      # Secrets — entered in the Render dashboard, never committed.
+      - key: DATABASE_URL
+        sync: false
+      - key: INITIAL_PASSWORD
+        sync: false
+      - key: NEXT_PUBLIC_BASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: API_KEY_SECRET
+        generateValue: true
+      - key: MACHINE_ID_SALT
+        generateValue: true

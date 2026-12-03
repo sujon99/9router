@@ -31,7 +31,9 @@ RUN --mount=type=cache,target=/root/.npm \
 
 COPY . ./
 ENV NEXT_TELEMETRY_DISABLED=1
-RUN npm run build
+# next build needs well over the default ~2GB heap for this app.
+ARG BUILD_HEAP_MB=6144
+RUN NODE_OPTIONS="--max-old-space-size=${BUILD_HEAP_MB}" npm run build
 
 # https://github.com/decolua/9router/issues/5245
 # wreq-js and playwright-core are lazy runtime dependencies (loaded by

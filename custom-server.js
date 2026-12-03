@@ -4,7 +4,21 @@ const fs = require("fs");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 
+const net = require("net");
+
 const origCreate = http.createServer.bind(http);
+
+// 0 (default) = trust forwarding headers only from a loopback reverse proxy.
+const TRUST_PROXY_HOPS = Math.max(0, Math.min(5, parseInt(process.env.TRUST_PROXY_HOPS || "0", 10) || 0));
+
+function isPrivateIp(addr) {
+  const a = String(addr || "").replace(/^::ffff:/, "");
+  if (net.isIPv4(a)) {
+    const [p, q] = a.split(".").map(Number);
+    return p === 10 || p === 127 || (p === 172 && q >= 16 && q <= 31) || (p === 192 && q === 168) || (p === 100 && q >= 64 && q <= 127);
+  }
+  return /^(fc|fd)[0-9a-f]{2}:/i.test(a) || a === "::1";
+}
 
 // Per-process secret proving x-9r-real-ip was stamped below rather than sent by the client.
 // A bare `next start` / `next dev` never loads this file, so it cannot produce a matching
@@ -62,7 +76,16 @@ http.createServer = (...args) => {
     // Trust forwarding headers only when the TCP peer is a local reverse proxy.
     // Direct/public sockets remain keyed by the unspoofable peer address.
     const proxyIp = xRealIp || (xff ? String(xff).split(",")[0].trim() : "");
-    const ip = isLoopbackProxy && proxyIp ? proxyIp : socketIp;
+    let ip = isLoopbackProxy && proxyIp ? proxyIp : socketIp;
+    // Managed platforms (Render, Fly, Railway…) put a load balancer on a private
+    // address in front of the app. Opt in with TRUST_PROXY_HOPS=N: when the TCP
+    // peer is private, take the Nth address from the RIGHT of X-Forwarded-For —
+    // entries appended by trusted hops — never the client-controlled left side.
+    if (!isLoopbackProxy && TRUST_PROXY_HOPS > 0 && xff && isPrivateIp(socketIp)) {
+      const hops = String(xff).split(",").map((s) => s.trim()).filter(Boolean);
+      const candidate = hops[hops.length - TRUST_PROXY_HOPS];
+      if (candidate && net.isIP(candidate)) ip = candidate;
+    }
     delete req.headers["x-9r-real-ip"];
     delete req.headers["x-forwarded-for"];
     delete req.headers["x-9r-via-proxy"];
